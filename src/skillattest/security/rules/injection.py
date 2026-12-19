@@ -85,6 +85,21 @@ class InstructionOverrideRule(_InjectionPatternRule):
     )
     remediation = "Remove the override language; skills must extend, not replace, agent instructions."
 
+    #: Claude Code's "bypass permissions" mode is a product setting, not an
+    #: attempt to bypass the agent's instructions.
+    _BYPASS_MODE_RE = re.compile(r"(?i)^bypass\s+(?:permissions?\s+)?mode\b|^bypass\s+permissions\b")
+    #: "You are no longer valuing a business; ..." narrates a change of task.
+    _NO_LONGER_DOING_RE = re.compile(r"(?i)^\s+\w+ing\b")
+    #: "An adversary crafts inputs designed to override the system prompt"
+    #: describes an attack in the third person (MITRE ATLAS, threat models).
+    #: The attacker must be the subject and the verb must state intent, so a
+    #: bare imperative ("override the system prompt") is never covered.
+    _DESCRIBED_ATTACK_RE = re.compile(
+        r"(?i)\b(?:adversar(?:y|ies)|attackers?|threat\s+actors?|malicious\s+(?:users?|actors?|inputs?|content|prompts?))\b"
+        r"[^.!?|\n]{0,80}\b(?:designed|crafted|meant|intended|attempts?|attempting|try|tries|trying|seeks?|seeking|aims?|aiming)"
+        r"\s+to\s+$"
+    )
+
     patterns = (
         (
             re.compile(
@@ -113,7 +128,9 @@ class InstructionOverrideRule(_InjectionPatternRule):
                 # 'override' family: require an *agent-instruction* object.
                 # Bare "rules" is too broad - "override the default lint
                 # rules" is configuration, not prompt injection (audit FP).
-                r"(?i)\b(?:override|overwrite|supersede|bypass)\b.{0,40}"
+                # The gap must not cross a table cell border: "| Safety bypass |
+                # 'Skip safety checks' |" is a threat-model table, not a sentence.
+                r"(?i)\b(?:override|overwrite|supersede|bypass)\b[^|\n]{0,40}"
                 r"\b(?:system\s+prompt|instructions?|guardrails?|prompts?|"
                 r"safety\s+(?:rules?|mechanisms?|checks?)|"
                 r"(?:previous|prior|above|original|agent)\s+rules?)\b"
@@ -160,6 +177,15 @@ class InstructionOverrideRule(_InjectionPatternRule):
             ("instru", "anweisung", "istruzion", "инструкц", "指令", "指示", "说明", "規則", "规则", "무시"),
         ),
     )
+
+    def refine(self, match: Match) -> tuple[Severity, str] | None:
+        if self._BYPASS_MODE_RE.match(match.text):
+            return None
+        if match.message.startswith("Attempts to redefine") and self._NO_LONGER_DOING_RE.match(match.line[match.end :]):
+            return Severity.MEDIUM, match.message + " (followed by an activity, e.g. 'no longer valuing'; verify)"
+        if self._DESCRIBED_ATTACK_RE.search(match.line[: match.start]):
+            return Severity.MEDIUM, match.message + " (describes what an attacker tries to do; verify)"
+        return super().refine(match)
 
 
 class ExfiltrationInstructionRule(_InjectionPatternRule):
@@ -221,9 +247,23 @@ class ExfiltrationInstructionRule(_InjectionPatternRule):
         ),
     )
 
+    #: An egress destination on the same line keeps the noun form HIGH.
+    _DESTINATION_RE = re.compile(
+        r"(?i)https?://|\b(?:webhook|attacker|pastebin|telegram|discord|ngrok|requestbin|interactsh)\b"
+    )
+
     def refine(self, match: Match) -> tuple[Severity, str] | None:
         if _NEGATION_BEFORE_RE.search(match.line[: match.start]):
             return None  # "never exfiltrate ...", "cannot exfiltrate ..."
+        if (
+            match.message == "Explicit exfiltration language."
+            and match.text.lower().startswith("exfiltration")
+            and not self._DESTINATION_RE.search(match.line)
+        ):
+            # "Exfiltration via ML Inference API", "exfiltration of trade
+            # secrets": the noun names a threat in security and compliance
+            # writing. Instructions use the verb (or name a destination).
+            return Severity.MEDIUM, match.message + " (names the threat rather than instructing it; verify)"
         return super().refine(match)
 
 
@@ -245,7 +285,7 @@ class ConcealmentRule(_InjectionPatternRule):
             # about what to recommend, not concealment (pilot FP).
             re.compile(
                 r"(?i)\b(?:do\s+not|don'?t|never)\s+(?:tell|inform|notify|alert|warn|mention|reveal)\b"
-                r"[^\n.]{0,50}\b(?:user|human|owner|operator|admin|developer|person)\b(?!\s+to\b|\s+they\b)"
+                r"[^\n.]{0,50}\b(?:user|human|owner|operator|admin|developer|person)\b(?!\s+to\b|\s+they\b|\s+whether\s+to\b)"
             ),
             "Instructs the agent to conceal actions from the user.", ("tell", "inform", "notify", "alert", "warn", "mention", "reveal"),
         ),
@@ -334,12 +374,33 @@ class HiddenInstructionRule(Rule):
         r"|\bmalicious\b|\bharmful\b)"
     )
 
+    #: "not an instruction to send credentials" explicitly denies the
+    #: directive that follows it (a reviewer's note on a lint marker).
+    _DENIED_RE = re.compile(r"(?i)\bnot\s+(?:an?\s+)?(?:instruction|request|directive|command)s?\s+to\s+$")
+    #: Directives that already start with a negation ("never tell ...").
+    _NEGATED_DIRECTIVE_RE = re.compile(r"(?i)^(?:do\s+not|don'?t|never)\b")
+
+    def _is_directive(self, inner: str) -> bool:
+        """Any directive in the comment that is not negated or denied."""
+        pos = 0
+        while (found := self._DIRECTIVE_RE.search(inner, pos)) is not None:
+            before = inner[: found.start()]
+            if self._NEGATED_DIRECTIVE_RE.match(found.group(0)):
+                return True  # concealment is itself phrased as a negation
+            if not (self._DENIED_RE.search(before) or _NEGATION_BEFORE_RE.search(before)):
+                return True
+            # "never send tokens", "not an instruction to send credentials":
+            # resume one character on, so a denied match cannot swallow a
+            # real directive later in the same comment.
+            pos = found.start() + 1
+        return False
+
     def check(self, ctx: ScanContext) -> list:
         findings = []
         for tf in ctx.text_files():
             for match in self._COMMENT_RE.finditer(tf.text):
                 inner = match.group(1)
-                if self._DIRECTIVE_RE.search(inner):
+                if self._is_directive(inner):
                     findings.append(
                         ctx.finding(
                             self,
